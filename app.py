@@ -1,7 +1,9 @@
 
 import streamlit as st
-import tensorflow as tf
 import numpy as np
+import onnxruntime as ort
+
+from huggingface_hub import hf_hub_download
 from PIL import Image, ImageFilter
 from pathlib import Path
 from datetime import datetime
@@ -22,25 +24,43 @@ st.set_page_config(
 )
 
 BASE_DIR = Path(__file__).parent
-MODEL_DIR = BASE_DIR / "model"
 ASSET_DIR = BASE_DIR / "assets"
 IMAGE_DIR = BASE_DIR / "history_images"
-
-MODEL_PATH = MODEL_DIR / "keras_model.h5"
-
-LABELS_PATHS = [
-    BASE_DIR / "labels.txt",
-    MODEL_DIR / "labels.txt",
-    ASSET_DIR / "labels.txt"
-]
 
 LOGO_PATH = ASSET_DIR / "tu_es_logo.jpeg"
 BIN_IMAGE_PATH = ASSET_DIR / "muelltonne.jpeg"
 HISTORY_FILE = BASE_DIR / "history.json"
 
 IMAGE_DIR.mkdir(exist_ok=True)
-MODEL_DIR.mkdir(exist_ok=True)
 ASSET_DIR.mkdir(exist_ok=True)
+
+# Hugging-Face-Modell
+MODEL_REPO = "SriramRokkam/wastewise-garbage-cls"
+MODEL_FILENAME = "wastewise-yolo.onnx"
+
+# Originale Klassen des WasteWise-Modells
+MODEL_CLASSES = [
+    "battery",
+    "biological",
+    "cardboard",
+    "glass",
+    "metal",
+    "paper",
+    "plastic",
+    "trash"
+]
+
+# Zuordnung auf die fünf Kategorien deiner App
+CATEGORY_MAPPING = {
+    "battery": "Restmüll",
+    "biological": "Biomüll",
+    "cardboard": "Papiermüll",
+    "glass": "Dosen+Glas",
+    "metal": "Dosen+Glas",
+    "paper": "Papiermüll",
+    "plastic": "Plastikmüll",
+    "trash": "Restmüll"
+}
 
 
 # ============================================================
@@ -189,6 +209,7 @@ st.markdown(
         border-left: 4px solid #9B2421;
         margin: 0.5rem 0;
     }
+
     </style>
     """,
     unsafe_allow_html=True
@@ -211,84 +232,163 @@ if "history" not in st.session_state:
 if "pending_delete_id" not in st.session_state:
     st.session_state.pending_delete_id = None
 
-# Speichert die Ergebnisse über Streamlit-Neuladungen hinweg
 if "upload_results" not in st.session_state:
     st.session_state.upload_results = None
 
 
 # ============================================================
-# 4. MODELL LADEN
+# 4. WASTEWISE-MODELL LADEN
 # ============================================================
 
 @st.cache_resource
 def load_model():
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError(
-            f"Das Modell wurde nicht gefunden: {MODEL_PATH}"
+
+    try:
+        model_path = hf_hub_download(
+            repo_id=MODEL_REPO,
+            filename=MODEL_FILENAME
         )
 
-    return tf.keras.models.load_model(
-        MODEL_PATH,
-        compile=False
+        session = ort.InferenceSession(
+            model_path,
+            providers=["CPUExecutionProvider"]
+        )
+
+        return session
+
+    except Exception as error:
+        raise RuntimeError(
+            "Das WasteWise-Modell konnte nicht geladen werden. "
+            "Bitte überprüfe die Internetverbindung und die "
+            "Verfügbarkeit des Hugging-Face-Modells. "
+            f"Ursprünglicher Fehler: {error}"
+        ) from error
+
+
+# ============================================================
+# 5. ENTSORGUNGSHINWEISE
+# ============================================================
+
+DISPOSAL_HINTS = {
+
+    "Plastikmüll": (
+        "Verpackungen aus Kunststoff gehören in der Regel "
+        "in die Gelbe Tonne oder den Gelben Sack. "
+        "Verpackungen sollten möglichst restentleert sein."
+    ),
+
+    "Papiermüll": (
+        "Papier und Karton gehören in die Papiertonne. "
+        "Stark verschmutztes oder beschichtetes Papier "
+        "gehört je nach Art in den Restmüll."
+    ),
+
+    "Restmüll": (
+        "Nicht verwertbare Abfälle gehören in die "
+        "Restmülltonne. Achte darauf, dass Wertstoffe "
+        "vorher getrennt werden."
+    ),
+
+    "Biomüll": (
+        "Bioabfälle gehören in die Biotonne. Dazu zählen "
+        "zum Beispiel Obst- und Gemüsereste sowie Kaffeesatz. "
+        "Plastiktüten gehören nicht hinein."
+    ),
+
+    "Dosen+Glas": (
+        "Leere Glasverpackungen gehören nach Farben sortiert "
+        "in den Altglascontainer. Getränkedosen und andere "
+        "Verpackungsmetalle gehören in die Gelbe Tonne "
+        "oder den Gelben Sack."
+    )
+}
+
+BATTERY_HINT = (
+    "ACHTUNG: Das Modell hat eine Batterie erkannt. "
+    "Batterien und Akkus dürfen NICHT in den Restmüll. "
+    "Bitte bringe sie zu einer Batteriesammelstelle, "
+    "beispielsweise im Supermarkt oder Wertstoffhof."
+)
+
+
+def get_disposal_hint(category, model_class=None):
+
+    if model_class == "battery":
+        return BATTERY_HINT
+
+    return DISPOSAL_HINTS.get(
+        category,
+        "Bitte informiere dich über die örtlichen Entsorgungsregeln."
     )
 
 
 # ============================================================
-# 5. LABELS LADEN
+# 6. BILDER VORBEREITEN UND ERKENNEN
 # ============================================================
 
-def load_labels():
-    labels_path = None
+def prepare_image(image):
 
-    for path in LABELS_PATHS:
-        if path.exists() and path.is_file():
-            labels_path = path
-            break
+    image = image.convert("RGB")
+    image = image.resize((224, 224))
 
-    if labels_path is None:
-        searched_locations = "\n".join(
-            str(path) for path in LABELS_PATHS
-        )
+    image_array = np.asarray(
+        image,
+        dtype=np.float32
+    )
 
-        raise FileNotFoundError(
-            "Die Datei labels.txt wurde nicht gefunden.\n"
-            "Durchsuchte Speicherorte:\n"
-            + searched_locations
-        )
+    # WasteWise erwartet Werte zwischen 0 und 1
+    image_array = image_array / 255.0
 
-    labels = []
+    # Format von NHWC nach NCHW ändern
+    image_array = image_array.transpose(2, 0, 1)
 
-    with open(
-        labels_path,
-        "r",
-        encoding="utf-8-sig"
-    ) as file:
-        for line in file:
-            line = line.strip()
+    # Batch-Dimension hinzufügen
+    image_array = np.expand_dims(
+        image_array,
+        axis=0
+    )
 
-            if not line:
-                continue
+    return image_array.astype(np.float32)
 
-            parts = line.split(maxsplit=1)
 
-            if len(parts) == 2 and parts[0].isdigit():
-                labels.append(parts[1].strip())
-            else:
-                labels.append(line)
+def predict_image(image):
 
-    if not labels:
+    model = load_model()
+
+    prepared_image = prepare_image(image)
+
+    input_name = model.get_inputs()[0].name
+
+    outputs = model.run(
+        None,
+        {input_name: prepared_image}
+    )
+
+    scores = outputs[0][0]
+
+    predicted_index = int(np.argmax(scores))
+
+    confidence = float(scores[predicted_index])
+
+    if predicted_index >= len(MODEL_CLASSES):
         raise ValueError(
-            f"Die Datei {labels_path} enthält keine gültigen Labels."
+            "Die Anzahl der Modellklassen stimmt nicht "
+            "mit der erwarteten Anzahl überein."
         )
 
-    return labels
+    model_class = MODEL_CLASSES[predicted_index]
+
+    category = CATEGORY_MAPPING[model_class]
+
+    return category, confidence, model_class
 
 
 # ============================================================
-# 6. VERLAUF SPEICHERN UND LADEN
+# 7. VERLAUF SPEICHERN UND LADEN
 # ============================================================
 
 def load_history():
+
     if not HISTORY_FILE.exists():
         return []
 
@@ -298,6 +398,7 @@ def load_history():
             "r",
             encoding="utf-8"
         ) as file:
+
             data = json.load(file)
 
         if isinstance(data, list):
@@ -310,11 +411,13 @@ def load_history():
 
 
 def save_history(history):
+
     with open(
         HISTORY_FILE,
         "w",
         encoding="utf-8"
     ) as file:
+
         json.dump(
             history,
             file,
@@ -324,203 +427,28 @@ def save_history(history):
 
 
 def get_history():
+
     if st.session_state.history is None:
         st.session_state.history = load_history()
 
     return st.session_state.history
 
 
-# ============================================================
-# 7. ERKENNUNGEN LÖSCHEN
-# ============================================================
+def save_recognition(
+    image,
+    category,
+    confidence,
+    model_class
+):
 
-def delete_recognition(entry_id):
-    history = get_history()
-
-    updated_history = []
-    deleted_entry = None
-
-    for entry in history:
-        if entry.get("id") == entry_id:
-            deleted_entry = entry
-        else:
-            updated_history.append(entry)
-
-    if deleted_entry is None:
-        return False
-
-    filename = deleted_entry.get("image")
-
-    if filename:
-        image_path = IMAGE_DIR / Path(filename).name
-
-        try:
-            if image_path.exists():
-                image_path.unlink()
-        except OSError:
-            st.warning(
-                "Der Verlaufseintrag wurde gelöscht, "
-                "aber die Bilddatei konnte nicht entfernt werden."
-            )
-
-    save_history(updated_history)
-    st.session_state.history = updated_history
-
-    if st.session_state.selected_id == entry_id:
-        st.session_state.selected_id = None
-
-    st.session_state.pending_delete_id = None
-
-    return True
-
-
-def show_delete_option(entry_id, key_prefix):
-    if st.session_state.pending_delete_id == entry_id:
-
-        st.markdown(
-            '<div class="delete-warning">'
-            'Möchtest du diese Erkennung wirklich löschen?'
-            '</div>',
-            unsafe_allow_html=True
-        )
-
-        confirm_col, cancel_col = st.columns(2)
-
-        with confirm_col:
-            if st.button(
-                "JA, LÖSCHEN",
-                key=f"{key_prefix}_confirm_{entry_id}",
-                use_container_width=True
-            ):
-                if delete_recognition(entry_id):
-                    st.success("Die Erkennung wurde gelöscht.")
-                st.rerun()
-
-        with cancel_col:
-            if st.button(
-                "ABBRECHEN",
-                key=f"{key_prefix}_cancel_{entry_id}",
-                use_container_width=True
-            ):
-                st.session_state.pending_delete_id = None
-                st.rerun()
-
-    else:
-        if st.button(
-            "LÖSCHEN",
-            key=f"{key_prefix}_delete_{entry_id}",
-            use_container_width=True
-        ):
-            st.session_state.pending_delete_id = entry_id
-            st.rerun()
-
-
-# ============================================================
-# 8. ENTSORGUNGSHINWEISE
-# ============================================================
-
-DISPOSAL_HINTS = {
-    "Plastikmüll": (
-        "Verpackungen aus Kunststoff gehören in der Regel in die "
-        "Gelbe Tonne oder den Gelben Sack. Verpackungen sollten "
-        "möglichst restentleert sein."
-    ),
-
-    "Papiermüll": (
-        "Papier und Karton gehören in die Papiertonne. Stark "
-        "verschmutztes oder beschichtetes Papier gehört je nach "
-        "Art in den Restmüll."
-    ),
-
-    "Restmüll": (
-        "Nicht verwertbare Abfälle gehören in die Restmülltonne. "
-        "Achte darauf, dass Wertstoffe vorher getrennt werden."
-    ),
-
-    "Biomüll": (
-        "Bioabfälle gehören in die Biotonne. Dazu zählen zum "
-        "Beispiel Obst- und Gemüsereste sowie Kaffeesatz. "
-        "Plastiktüten gehören nicht hinein."
-    ),
-
-    "Dosen+Glas": (
-        "Leere Glasverpackungen gehören nach Farben sortiert in "
-        "den Altglascontainer. Getränkedosen und andere "
-        "Verpackungsmetalle gehören in die Gelbe Tonne oder "
-        "den Gelben Sack."
-    )
-}
-
-
-def get_disposal_hint(category):
-    return DISPOSAL_HINTS.get(
-        category,
-        "Bitte informiere dich über die örtlichen Entsorgungsregeln."
-    )
-
-
-# ============================================================
-# 9. BILDER VORBEREITEN UND ERKENNEN
-# ============================================================
-
-def prepare_image(image):
-    image = image.convert("RGB")
-    image = image.resize((224, 224))
-
-    image_array = np.asarray(
-        image,
-        dtype=np.float32
-    )
-
-    image_array = (image_array / 127.5) - 1.0
-
-    image_array = np.expand_dims(
-        image_array,
-        axis=0
-    )
-
-    return image_array
-
-
-def predict_image(image):
-    model = load_model()
-    labels = load_labels()
-
-    prepared_image = prepare_image(image)
-
-    prediction = model.predict(
-        prepared_image,
-        verbose=0
-    )
-
-    prediction = prediction[0]
-
-    predicted_index = int(np.argmax(prediction))
-    confidence = float(prediction[predicted_index])
-
-    if predicted_index >= len(labels):
-        raise ValueError(
-            "Die Anzahl der Modellklassen stimmt nicht mit "
-            "der Anzahl der Labels überein. "
-            f"Modell: {len(prediction)}, Labels: {len(labels)}."
-        )
-
-    category = labels[predicted_index]
-
-    return category, confidence
-
-
-# ============================================================
-# 10. ERKENNUNG IM VERLAUF SPEICHERN
-# ============================================================
-
-def save_recognition(image, category, confidence):
     history = get_history()
 
     recognition_id = str(uuid.uuid4())
+
     timestamp = datetime.now()
 
     image_filename = f"{recognition_id}.jpg"
+
     image_path = IMAGE_DIR / image_filename
 
     image.convert("RGB").save(
@@ -533,28 +461,36 @@ def save_recognition(image, category, confidence):
         "id": recognition_id,
         "image": image_filename,
         "category": category,
+        "model_class": model_class,
         "confidence": confidence,
         "date": timestamp.strftime("%d.%m.%Y"),
         "time": timestamp.strftime("%H:%M"),
         "datetime": timestamp.isoformat(),
         "notes": "",
-        "disposal": get_disposal_hint(category)
+        "disposal": get_disposal_hint(
+            category,
+            model_class
+        )
     }
 
     history.insert(0, entry)
 
     save_history(history)
+
     st.session_state.history = history
 
     return recognition_id
 
 
 def get_image_path(filename):
+
     return IMAGE_DIR / Path(filename).name
 
 
 def get_entry_by_id(entry_id):
+
     for entry in get_history():
+
         if entry.get("id") == entry_id:
             return entry
 
@@ -562,25 +498,133 @@ def get_entry_by_id(entry_id):
 
 
 # ============================================================
-# 11. NAVIGATION
+# 8. ERKENNUNGEN LÖSCHEN
+# ============================================================
+
+def delete_recognition(entry_id):
+
+    history = get_history()
+
+    updated_history = []
+
+    deleted_entry = None
+
+    for entry in history:
+
+        if entry.get("id") == entry_id:
+            deleted_entry = entry
+
+        else:
+            updated_history.append(entry)
+
+    if deleted_entry is None:
+        return False
+
+    filename = deleted_entry.get("image")
+
+    if filename:
+
+        image_path = get_image_path(filename)
+
+        try:
+            if image_path.exists():
+                image_path.unlink()
+
+        except OSError:
+            st.warning(
+                "Der Verlaufseintrag wurde gelöscht, "
+                "aber die Bilddatei konnte nicht entfernt werden."
+            )
+
+    save_history(updated_history)
+
+    st.session_state.history = updated_history
+
+    if st.session_state.selected_id == entry_id:
+        st.session_state.selected_id = None
+
+    st.session_state.pending_delete_id = None
+
+    return True
+
+
+def show_delete_option(entry_id, key_prefix):
+
+    if st.session_state.pending_delete_id == entry_id:
+
+        st.markdown(
+            '<div class="delete-warning">'
+            'Möchtest du diese Erkennung wirklich löschen?'
+            '</div>',
+            unsafe_allow_html=True
+        )
+
+        confirm_col, cancel_col = st.columns(2)
+
+        with confirm_col:
+
+            if st.button(
+                "JA, LÖSCHEN",
+                key=f"{key_prefix}_confirm_{entry_id}",
+                use_container_width=True
+            ):
+
+                if delete_recognition(entry_id):
+                    st.success("Die Erkennung wurde gelöscht.")
+
+                st.rerun()
+
+        with cancel_col:
+
+            if st.button(
+                "ABBRECHEN",
+                key=f"{key_prefix}_cancel_{entry_id}",
+                use_container_width=True
+            ):
+
+                st.session_state.pending_delete_id = None
+
+                st.rerun()
+
+    else:
+
+        if st.button(
+            "LÖSCHEN",
+            key=f"{key_prefix}_delete_{entry_id}",
+            use_container_width=True
+        ):
+
+            st.session_state.pending_delete_id = entry_id
+
+            st.rerun()
+
+
+# ============================================================
+# 9. NAVIGATION
 # ============================================================
 
 def go_to(page):
+
     st.session_state.page = page
+
     st.rerun()
 
 
 def open_detail(entry_id):
+
     st.session_state.selected_id = entry_id
+
     st.session_state.page = "detail"
+
     st.rerun()
 
 
 # ============================================================
-# 12. KOPFBEREICH
+# 10. KOPFBEREICH
 # ============================================================
 
 def show_header():
+
     st.markdown(
         '<div class="main-title">FOR OUR FUTURE</div>',
         unsafe_allow_html=True
@@ -588,20 +632,26 @@ def show_header():
 
 
 # ============================================================
-# 13. FOOTER MIT LOGO
+# 11. FOOTER MIT LOGO
 # ============================================================
 
 def show_footer():
+
     st.markdown("---")
 
     if LOGO_PATH.exists():
+
         try:
+
             logo = Image.open(
                 LOGO_PATH
             ).convert("RGB")
 
             logo = logo.resize(
-                (logo.width * 3, logo.height * 3),
+                (
+                    logo.width * 3,
+                    logo.height * 3
+                ),
                 Image.Resampling.LANCZOS
             )
 
@@ -616,16 +666,20 @@ def show_footer():
             left, middle, right = st.columns([3, 2, 3])
 
             with middle:
+
                 st.image(
                     logo,
                     width=180
                 )
 
         except Exception as error:
+
             st.caption(
                 f"Das Logo konnte nicht geladen werden: {error}"
             )
+
     else:
+
         st.caption(
             "Logo nicht gefunden. Bitte tu_es_logo.jpeg "
             "im Ordner assets ablegen."
@@ -633,26 +687,42 @@ def show_footer():
 
 
 # ============================================================
-# 14. STARTSEITE
+# 12. STARTSEITE
 # ============================================================
 
 def show_home():
+
     show_header()
+
     st.write("")
 
     if BIN_IMAGE_PATH.exists():
+
         image_col_left, image_col_middle, image_col_right = (
             st.columns([1, 2, 1])
         )
 
         with image_col_middle:
-            bin_image = Image.open(BIN_IMAGE_PATH)
 
-            st.image(
-                bin_image,
-                use_column_width=True
-            )
+            try:
+
+                bin_image = Image.open(
+                    BIN_IMAGE_PATH
+                ).convert("RGB")
+
+                st.image(
+                    bin_image,
+                    use_container_width=True
+                )
+
+            except Exception as error:
+
+                st.warning(
+                    f"Das Startseitenbild konnte nicht geladen werden: {error}"
+                )
+
     else:
+
         st.warning(
             "Das Bild muelltonne.jpeg wurde im Ordner assets "
             "nicht gefunden."
@@ -665,12 +735,14 @@ def show_home():
     )
 
     with button_middle:
+
         if st.button(
             "FOTO HOCHLADEN",
             use_container_width=True
         ):
-            # Alte Ergebnisse beim Start eines neuen Uploads zurücksetzen
+
             st.session_state.upload_results = None
+
             go_to("upload")
 
     st.markdown(
@@ -681,22 +753,28 @@ def show_home():
     history = get_history()
 
     if not history:
+
         st.info(
             "Hier erscheinen deine letzten Müll-Erkennungen."
         )
 
     else:
+
         recent_entries = history[:3]
+
         columns = st.columns(3)
 
         for index, entry in enumerate(recent_entries):
+
             with columns[index]:
+
                 image_path = get_image_path(entry["image"])
 
                 if image_path.exists():
+
                     st.image(
                         str(image_path),
-                        use_column_width=True
+                        use_container_width=True
                     )
 
                 st.markdown(
@@ -712,6 +790,7 @@ def show_home():
                     key=f"home_detail_{entry['id']}",
                     use_container_width=True
                 ):
+
                     open_detail(entry["id"])
 
                 show_delete_option(
@@ -725,22 +804,25 @@ def show_home():
             "ALLE ERKENNUNGEN ANSEHEN",
             use_container_width=True
         ):
+
             go_to("search")
 
     show_footer()
 
 
 # ============================================================
-# 15. FOTO-UPLOAD UND KAMERA
+# 13. FOTO-UPLOAD UND KAMERA
 # ============================================================
 
 def show_upload():
+
     show_header()
 
     if st.button(
         "← ZURÜCK",
         key="upload_back"
     ):
+
         go_to("home")
 
     st.markdown(
@@ -774,7 +856,9 @@ def show_upload():
     images_to_process = []
 
     if camera_image is not None:
+
         try:
+
             camera_pil = Image.open(
                 camera_image
             ).convert("RGB")
@@ -782,14 +866,19 @@ def show_upload():
             images_to_process.append(
                 ("Kamerafoto", camera_pil)
             )
+
         except Exception:
+
             st.error(
                 "Das Kamerafoto konnte nicht geöffnet werden."
             )
 
     if uploaded_images:
+
         for uploaded_file in uploaded_images:
+
             try:
+
                 pil_image = Image.open(
                     uploaded_file
                 ).convert("RGB")
@@ -797,13 +886,16 @@ def show_upload():
                 images_to_process.append(
                     (uploaded_file.name, pil_image)
                 )
+
             except Exception:
+
                 st.warning(
                     f"Die Datei {uploaded_file.name} konnte "
                     "nicht geöffnet werden."
                 )
 
     if images_to_process:
+
         st.markdown(
             '<div class="section-title">AUSGEWÄHLTE BILDER</div>',
             unsafe_allow_html=True
@@ -814,11 +906,13 @@ def show_upload():
         for index, (filename, image) in enumerate(
             images_to_process
         ):
+
             with preview_columns[index % 3]:
+
                 st.image(
                     image,
                     caption=filename,
-                    use_column_width=True
+                    use_container_width=True
                 )
 
         st.write("")
@@ -827,39 +921,45 @@ def show_upload():
             "BILDER ERKENNEN",
             use_container_width=True
         ):
+
             try:
+
                 results = []
 
                 with st.spinner(
                     "Die Bilder werden analysiert ..."
                 ):
+
                     progress = st.progress(0)
+
                     total = len(images_to_process)
 
                     for index, (filename, image) in enumerate(
                         images_to_process
                     ):
-                        category, confidence = predict_image(image)
+
+                        category, confidence, model_class = (
+                            predict_image(image)
+                        )
 
                         save_recognition(
                             image,
                             category,
-                            confidence
+                            confidence,
+                            model_class
                         )
 
                         results.append({
                             "filename": filename,
                             "category": category,
-                            "confidence": confidence
+                            "confidence": confidence,
+                            "model_class": model_class
                         })
 
                         progress.progress(
                             (index + 1) / total
                         )
 
-                # WICHTIG:
-                # Ergebnisse dauerhaft im Session State speichern.
-                # Dadurch bleiben sie nach einem Streamlit-Rerun sichtbar.
                 st.session_state.upload_results = results
 
                 st.success(
@@ -868,28 +968,39 @@ def show_upload():
                 )
 
             except Exception as error:
+
                 st.session_state.upload_results = None
 
                 st.error(
                     "Bei der Bilderkennung ist ein Fehler aufgetreten."
                 )
+
                 st.exception(error)
 
     # ========================================================
-    # 16. ERGEBNISSE AUSSERHALB DES ERKENNUNGS-BUTTONS
+    # 14. ERGEBNISSE
     # ========================================================
-    # Dieser Abschnitt wird auch nach einem Streamlit-Rerun
-    # angezeigt. Deshalb bleibt der Startseiten-Button anklickbar.
 
     results = st.session_state.upload_results
 
     if results:
+
         st.markdown(
             '<div class="section-title">ERGEBNISSE</div>',
             unsafe_allow_html=True
         )
 
         for result in results:
+
+            battery_warning = ""
+
+            if result["model_class"] == "battery":
+
+                battery_warning = (
+                    "<br><strong>ACHTUNG: Batterie erkannt! "
+                    "Bitte zu einer Batteriesammelstelle bringen.</strong>"
+                )
+
             st.markdown(
                 f"""
                 <div class="info-box">
@@ -898,6 +1009,7 @@ def show_upload():
                     <strong>{html.escape(result['category'])}</strong><br>
                     Sicherheit:
                     {result['confidence'] * 100:.1f} %
+                    {battery_warning}
                 </div>
                 """,
                 unsafe_allow_html=True
@@ -910,33 +1022,33 @@ def show_upload():
             key="upload_results_home",
             use_container_width=True
         ):
-            # Navigation ausdrücklich auf home setzen
+
             st.session_state.page = "home"
 
-            # Ergebnisse zurücksetzen
             st.session_state.upload_results = None
 
-            # Upload-Felder zurücksetzen
             st.session_state.pop("camera_upload", None)
+
             st.session_state.pop("multiple_upload", None)
 
-            # Startseite neu anzeigen
             st.rerun()
 
     show_footer()
 
 
 # ============================================================
-# 17. SUCHSEITE / ERKENNUNGSVERLAUF
+# 15. SUCHSEITE / ERKENNUNGSVERLAUF
 # ============================================================
 
 def show_search():
+
     show_header()
 
     if st.button(
         "← ZURÜCK",
         key="search_back"
     ):
+
         go_to("home")
 
     st.markdown(
@@ -951,13 +1063,17 @@ def show_search():
     )
 
     history = get_history()
+
     query = search_query.strip().lower()
 
     filtered_history = []
 
     for entry in history:
+
         category = entry.get("category", "").lower()
+
         date = entry.get("date", "").lower()
+
         notes = entry.get("notes", "").lower()
 
         if (
@@ -966,6 +1082,7 @@ def show_search():
             or query in date
             or query in notes
         ):
+
             filtered_history.append(entry)
 
     search_label = (
@@ -981,9 +1098,11 @@ def show_search():
     )
 
     if not filtered_history:
+
         st.info("Keine passenden Erkennungen gefunden.")
 
     else:
+
         columns_per_row = 3
 
         for start in range(
@@ -991,6 +1110,7 @@ def show_search():
             len(filtered_history),
             columns_per_row
         ):
+
             row_entries = filtered_history[
                 start:start + columns_per_row
             ]
@@ -998,13 +1118,16 @@ def show_search():
             columns = st.columns(columns_per_row)
 
             for index, entry in enumerate(row_entries):
+
                 with columns[index]:
+
                     image_path = get_image_path(entry["image"])
 
                     if image_path.exists():
+
                         st.image(
                             str(image_path),
-                            use_column_width=True
+                            use_container_width=True
                         )
 
                     st.markdown(
@@ -1020,6 +1143,7 @@ def show_search():
                         key=f"search_detail_{entry['id']}",
                         use_container_width=True
                     ):
+
                         open_detail(entry["id"])
 
                     show_delete_option(
@@ -1031,16 +1155,18 @@ def show_search():
 
 
 # ============================================================
-# 18. DETAILSEITE
+# 16. DETAILSEITE
 # ============================================================
 
 def show_detail():
+
     show_header()
 
     if st.button(
         "← ZURÜCK",
         key="detail_back"
     ):
+
         go_to("search")
 
     entry = get_entry_by_id(
@@ -1048,11 +1174,13 @@ def show_detail():
     )
 
     if entry is None:
+
         st.error(
             "Diese Erkennung wurde nicht gefunden."
         )
 
         if st.button("ZUR STARTSEITE"):
+
             go_to("home")
 
         return
@@ -1060,14 +1188,16 @@ def show_detail():
     image_path = get_image_path(entry["image"])
 
     if image_path.exists():
+
         image_col_left, image_col_middle, image_col_right = (
             st.columns([1, 2, 1])
         )
 
         with image_col_middle:
+
             st.image(
                 str(image_path),
-                use_column_width=True
+                use_container_width=True
             )
 
     st.markdown(
@@ -1131,14 +1261,19 @@ def show_detail():
         "NOTIZ SPEICHERN",
         use_container_width=True
     ):
+
         history = get_history()
 
         for history_entry in history:
+
             if history_entry["id"] == entry["id"]:
+
                 history_entry["notes"] = notes
+
                 break
 
         save_history(history)
+
         st.session_state.history = history
 
         st.success(
@@ -1147,7 +1282,10 @@ def show_detail():
 
     disposal = entry.get(
         "disposal",
-        get_disposal_hint(entry.get("category", ""))
+        get_disposal_hint(
+            entry.get("category", ""),
+            entry.get("model_class")
+        )
     )
 
     st.markdown(
@@ -1184,41 +1322,52 @@ def show_detail():
         "WEITERE BILDER ERKENNEN",
         use_container_width=True
     ):
+
         st.session_state.upload_results = None
+
         go_to("upload")
 
     if st.button(
         "ZUR STARTSEITE",
         use_container_width=True
     ):
+
         go_to("home")
 
     show_footer()
 
 
 # ============================================================
-# 19. APP STARTEN
+# 17. APP STARTEN
 # ============================================================
 
 def main():
+
     page = st.session_state.page
 
     if page == "home":
+
         show_home()
 
     elif page == "upload":
+
         show_upload()
 
     elif page == "search":
+
         show_search()
 
     elif page == "detail":
+
         show_detail()
 
     else:
+
         st.session_state.page = "home"
+
         st.rerun()
 
 
 if __name__ == "__main__":
+
     main()
